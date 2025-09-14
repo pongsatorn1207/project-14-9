@@ -1,7 +1,6 @@
 from flask import Flask, render_template, request, redirect, url_for, session, send_file, Response, jsonify
-import sqlite3, json, os, io
+import sqlite3, json, os, io, requests
 from datetime import datetime
-import pandas as pd
 import xlsxwriter
 
 app = Flask(__name__)
@@ -9,7 +8,31 @@ app.secret_key = 'secret_key'
 
 DB = "cow_data.db"
 USERS_FILE = "users.json"
-PI_STREAM_BASE = os.getenv("PI_STREAM_BASE", "http://10.137.41.166:5001")
+PI_STREAM_BASE = os.getenv("PI_STREAM_BASE", "http://192.168.1.163:5001")
+
+# ---------------- Telegram Config ----------------
+TELEGRAM_TOKEN = "8319289537:AAHFg85Qv1dtVNh9M1F8d6uaoqwS_sF2yIg"
+TELEGRAM_CHAT_ID = "6316752016"
+TEMP_THRESHOLD = 41.0  # เกณฑ์อุณหภูมิ (°C)
+
+def send_telegram_alert(temp, image_path=None):
+    """ส่งข้อความแจ้งเตือน + แนบรูป (ถ้ามี) ไป Telegram"""
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    msg = f"แจ้งเตือน! พบอุณหภูมิสูงเกินเกณฑ์\n{temp:.2f} °C"
+
+    try:
+        r1 = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": msg})
+        print("📨 sendMessage:", r1.status_code, r1.text)
+
+        if image_path and os.path.exists(image_path):
+            url_photo = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+            with open(image_path, "rb") as f:
+                r2 = requests.post(url_photo, data={"chat_id": TELEGRAM_CHAT_ID}, files={"photo": f})
+                print("📷 sendPhoto:", r2.status_code, r2.text)
+
+        print("✅ ส่งแจ้งเตือน Telegram แล้ว")
+    except Exception as e:
+        print("❌ ส่งแจ้งเตือนไม่สำเร็จ:", e)
 
 # -------------------- DB helpers -------------------------
 def get_db():
@@ -19,8 +42,8 @@ def get_db():
 
 def get_data(date=None, temp_min=None, start_time=None, end_time=None):
     conn = get_db()
-    q = "SELECT * FROM cow_data WHERE 1=1"
-    params = []
+    q = "SELECT * FROM cow_data WHERE temperature >= ?"
+    params = [TEMP_THRESHOLD]  # ดึงเฉพาะที่ ≥ 41
     if date:
         q += " AND DATE(timestamp)=?"
         params.append(date)
@@ -62,7 +85,7 @@ def login():
         if u in users and users[u]['password'] == p:
             session['user'] = u
             session['role'] = users[u]['role']
-            return redirect(url_for('realtime_camera'))
+            return redirect(url_for('dashboard'))
         return "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"
     return render_template('login.html')
 
@@ -71,46 +94,31 @@ def logout():
     session.clear()
     return redirect(url_for('login'))
 
-# -------------------- Register ----------------------------
 @app.route('/register', methods=['POST'])
 def register():
     username = request.form.get('new_username', '').strip()
     password = request.form.get('new_password', '').strip()
-
     if not username or not password:
         return "กรุณากรอกชื่อผู้ใช้และรหัสผ่านให้ครบถ้วน", 400
-
     users = load_users()
     if username in users:
         return "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว", 400
-
-    users[username] = {
-        "password": password,
-        "role": "user"
-    }
+    users[username] = {"password": password, "role": "user"}
     save_users(users)
     return redirect(url_for('login'))
 
-# -------------------- Routes: dashboard -------------------
+# -------------------- Dashboard ---------------------------
 @app.route('/dashboard')
 def dashboard():
     if 'user' not in session:
         return redirect(url_for('login'))
-    date = request.args.get('date') or None
-    temp_min = request.args.get('temp_min') or None
-    start_time = request.args.get('start_time') or None
-    end_time = request.args.get('end_time') or None
-    data = get_data(date, temp_min, start_time, end_time)
+    data = get_data()
     return render_template(
         'dashboard.html',
         data=data,
         active_page='dashboard',
         role=session.get('role'),
-        username=session.get('user'),
-        date_val=(date or ""),
-        temp_min_val=(temp_min or ""),
-        start_time_val=(start_time or ""),
-        end_time_val=(end_time or "")
+        username=session.get('user')
     )
 
 # -------------------- Download Excel ----------------------
@@ -119,13 +127,9 @@ def download_xlsx():
     if 'user' not in session:
         return redirect(url_for('login'))
 
-    date = request.args.get('date') or None
-    temp_min = request.args.get('temp_min') or None
-    start_time = request.args.get('start_time') or None
-    end_time = request.args.get('end_time') or None
-    rows = get_data(date, temp_min, start_time, end_time)
+    rows = get_data()
     if not rows:
-        return "ไม่พบข้อมูลตามเงื่อนไข", 404
+        return "ไม่พบข้อมูล", 404
 
     out = io.BytesIO()
     wb = xlsxwriter.Workbook(out, {'in_memory': True})
@@ -156,14 +160,7 @@ def download_xlsx():
 
     wb.close()
     out.seek(0)
-
-    filename = f"cow_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-    return send_file(
-        out,
-        as_attachment=True,
-        download_name=filename,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
+    return send_file(out, as_attachment=True, download_name="cow_data.xlsx")
 
 # -------------------- Users -------------------------------
 @app.route('/users')
@@ -217,13 +214,21 @@ def delete_user(username):
 # -------------------- Upload API --------------------------
 @app.route('/upload', methods=['POST'])
 def upload():
-    from werkzeug.utils import secure_filename
     image = request.files.get('image')
     temperature = request.form.get('temperature')
     if not image or not temperature:
         return "Missing image or temperature", 400
 
-    fname = secure_filename(image.filename or f"img_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+    try:
+        temp_val = float(temperature.strip())
+    except:
+        return "Invalid temperature", 400
+
+    if temp_val < TEMP_THRESHOLD:
+        print(f"ℹ️ Temp {temp_val} °C < {TEMP_THRESHOLD}, not saved")
+        return "ต่ำกว่าเกณฑ์ ไม่บันทึก", 200
+
+    fname = f"thermal_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
     save_path = os.path.join('static', 'images', fname)
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     image.save(save_path)
@@ -231,10 +236,13 @@ def upload():
     conn = get_db()
     conn.execute(
         "INSERT INTO cow_data (temperature, timestamp, image_path) VALUES (?, datetime('now','localtime'), ?)",
-        (temperature, save_path)
+        (temp_val, save_path)
     )
     conn.commit()
     conn.close()
+
+    send_telegram_alert(temp_val, save_path)
+    print(f"✅ Saved + Alert: {temp_val} °C")
     return "บันทึกสำเร็จ", 200
 
 # -------------------- Delete Image ------------------------
